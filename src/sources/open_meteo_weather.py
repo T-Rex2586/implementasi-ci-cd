@@ -1,4 +1,4 @@
-"""Open-Meteo Weather API ingestion for Indonesian monitoring points."""
+"""Open-Meteo Weather API ingestion across all 38 Indonesian provinces."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any
 import pandas as pd
 import requests
 
-from src.config import MONITORED_LOCATIONS, MonitoredLocation, Settings
+from src.config import MONITORED_PROVINCES, MonitoredProvince, Settings
 from src.utils.storage import persist_dataset_csv
 
 HOURLY_VARS = (
@@ -23,22 +23,21 @@ HOURLY_VARS = (
 
 def parse_weather_response(
     payload: dict[str, Any] | list[dict[str, Any]],
-    locations: tuple[MonitoredLocation, ...],
+    provinces: tuple[MonitoredProvince, ...],
     ingested_at_utc: str,
 ) -> pd.DataFrame:
-    """Normalize Open-Meteo Weather JSON into a flat DataFrame."""
+    """Normalize Open-Meteo Weather JSON into a flat province-level DataFrame."""
     entries = payload if isinstance(payload, list) else [payload]
     rows: list[dict[str, Any]] = []
 
-    for loc, entry in zip(locations, entries, strict=False):
+    for prov, entry in zip(provinces, entries, strict=False):
         hourly = entry.get("hourly") or {}
         times = hourly.get("time") or []
         for idx, ts in enumerate(times):
             row: dict[str, Any] = {
-                "location": loc.name,
-                "province": loc.province,
-                "latitude": entry.get("latitude", loc.latitude),
-                "longitude": entry.get("longitude", loc.longitude),
+                "province": prov.province,
+                "latitude": entry.get("latitude", prov.latitude),
+                "longitude": entry.get("longitude", prov.longitude),
                 "timestamp_utc": ts,
             }
             for var in HOURLY_VARS:
@@ -48,7 +47,6 @@ def parse_weather_response(
             rows.append(row)
 
     columns = [
-        "location",
         "province",
         "latitude",
         "longitude",
@@ -60,7 +58,7 @@ def parse_weather_response(
         return pd.DataFrame(columns=columns)
 
     df = pd.DataFrame(rows)[columns]
-    return df.drop_duplicates(subset=["location", "timestamp_utc"]).reset_index(drop=True)
+    return df.drop_duplicates(subset=["province", "timestamp_utc"]).reset_index(drop=True)
 
 
 def fetch_weather(
@@ -68,10 +66,10 @@ def fetch_weather(
     settings: Settings,
     compact_timestamp: str,
 ) -> dict[str, Any]:
-    """Fetch hourly meteorological data from Open-Meteo for Indonesia."""
+    """Fetch hourly meteorological data from Open-Meteo for all 38 Indonesian provinces."""
     params = {
-        "latitude": ",".join(str(loc.latitude) for loc in MONITORED_LOCATIONS),
-        "longitude": ",".join(str(loc.longitude) for loc in MONITORED_LOCATIONS),
+        "latitude": ",".join(str(prov.latitude) for prov in MONITORED_PROVINCES),
+        "longitude": ",".join(str(prov.longitude) for prov in MONITORED_PROVINCES),
         "hourly": ",".join(HOURLY_VARS),
         "forecast_days": 1,
         "timezone": "UTC",
@@ -85,7 +83,7 @@ def fetch_weather(
     ingested_at_utc = datetime.now(UTC).isoformat()
     df = parse_weather_response(
         response.json(),
-        locations=MONITORED_LOCATIONS,
+        provinces=MONITORED_PROVINCES,
         ingested_at_utc=ingested_at_utc,
     )
 

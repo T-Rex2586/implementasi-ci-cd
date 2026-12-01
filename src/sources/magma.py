@@ -20,12 +20,91 @@ LEVEL_PATTERNS = [
     (re.compile(r"level\s*i\b|normal", re.IGNORECASE), "Level I (Normal)"),
 ]
 
+PROVINCE_ALIASES = (
+    (re.compile(r"\bdaerah\s+istimewa\s+aceh\b", re.IGNORECASE), "Aceh"),
+    (re.compile(r"\bdaerah\s+istimewa\s+yogyakarta\b", re.IGNORECASE), "DI Yogyakarta"),
+)
+
+VOLCANO_SPLIT_RE = re.compile(r"\s+[-\u2013\u2014]\s+")
+REPORT_LINK_TEXT_RE = re.compile(r"^lihat\s+laporan(?:\s+aktivitas)?$", re.IGNORECASE)
+LEVEL_PREFIX_RE = re.compile(r"^level\s+(?:iv|iii|ii|i)\b", re.IGNORECASE)
+NON_VOLCANO_SLUGS = frozenset(
+    {
+        "tingkat-aktivitas",
+        "laporan",
+        "laporan-harian",
+        "informasi-letusan",
+        "peta-kawasan-rawan-bencana",
+        "cctv",
+        "gallery",
+        "live-seismogram",
+    }
+)
+
 
 def _normalize_level(text: str) -> str:
     for pattern, canonical in LEVEL_PATTERNS:
         if pattern.search(text):
             return canonical
     return "Unknown"
+
+
+def _normalize_province(raw_province: str) -> str:
+    cleaned = " ".join(raw_province.split())
+    for pattern, replacement in PROVINCE_ALIASES:
+        cleaned = pattern.sub(replacement, cleaned)
+    return cleaned.strip()
+
+
+def _extract_volcano_from_cell(td: Any, base_url: str) -> tuple[str, str, str] | None:
+    """Parse a MAGMA volcano cell like 'Merapi - DI Yogyakarta Lihat laporan'."""
+    link_tag = td.find("a", href=True)
+    href = str(link_tag["href"]).strip() if link_tag else ""
+    detail_url = urljoin(base_url, href) if href else base_url
+
+    parts = [
+        chunk
+        for chunk in td.stripped_strings
+        if not REPORT_LINK_TEXT_RE.match(chunk.strip())
+    ]
+    clean_text = " ".join(" ".join(parts).split())
+    if not clean_text:
+        return None
+    if clean_text.lower().startswith("tidak ada gunung api"):
+        return None
+    if LEVEL_PREFIX_RE.match(clean_text):
+        return None
+
+    split_parts = VOLCANO_SPLIT_RE.split(clean_text, maxsplit=1)
+    volcano_name = split_parts[0].strip()
+    province = _normalize_province(split_parts[1]) if len(split_parts) > 1 else ""
+    if not volcano_name:
+        return None
+    return volcano_name, province, detail_url
+
+
+def _add_record(
+    records: list[dict[str, Any]],
+    seen: set[str],
+    volcano_name: str,
+    province: str,
+    level: str,
+    detail_url: str,
+    scraped_at: str,
+) -> None:
+    key = volcano_name.strip().lower()
+    if not key or key in seen or level == "Unknown":
+        return
+    seen.add(key)
+    records.append(
+        {
+            "volcano_name": volcano_name.strip(),
+            "province": province,
+            "activity_level": level,
+            "detail_url": detail_url,
+            "scraped_at_utc": scraped_at,
+        }
+    )
 
 
 def parse_magma_html(html: str, base_url: str) -> list[dict[str, Any]]:
@@ -35,7 +114,6 @@ def parse_magma_html(html: str, base_url: str) -> list[dict[str, Any]]:
     seen: set[str] = set()
     scraped_at = datetime.now(UTC).isoformat()
 
-    # Strategy 1: Cards/sections grouped by alert level headings
     current_level = "Unknown"
     for element in soup.find_all(["h1", "h2", "h3", "h4", "h5", "tr", "a"]):
         text = " ".join(element.get_text(" ", strip=True).split())
@@ -49,52 +127,96 @@ def parse_magma_html(html: str, base_url: str) -> list[dict[str, Any]]:
             continue
 
         if element.name == "tr":
-            cells = [
-                " ".join(td.get_text(" ", strip=True).split())
-                for td in element.find_all("td")
-            ]
-            if len(cells) >= 2:
+            tds = element.find_all("td", recursive=False) or element.find_all("td")
+            if not tds:
+                continue
+            cells = [" ".join(td.get_text(" ", strip=True).split()) for td in tds]
+
+            # Format 1 (Live MAGMA table): rowspan group header row [Level, Count, optional volcano]
+            header_level = _normalize_level(cells[0])
+            if len(tds) >= 2 and header_level != "Unknown" and cells[1].isdigit():
+                current_level = header_level
+                if len(tds) >= 3:
+                    parsed = _extract_volcano_from_cell(tds[2], base_url)
+                    if parsed is not None:
+                        volcano_name, province, detail_url = parsed
+                        _add_record(
+                            records,
+                            seen,
+                            volcano_name,
+                            province,
+                            current_level,
+                            detail_url,
+                            scraped_at,
+                        )
+                continue
+
+            # Format 1b (Live MAGMA table): single-td continuation rows under rowspan
+            if len(tds) == 1:
+                parsed = _extract_volcano_from_cell(tds[0], base_url)
+                if parsed is not None:
+                    volcano_name, province, detail_url = parsed
+                    _add_record(
+                        records,
+                        seen,
+                        volcano_name,
+                        province,
+                        current_level,
+                        detail_url,
+                        scraped_at,
+                    )
+                continue
+
+            # Format 2: Multi-column table row [Volcano, Province, optional Level]
+            if len(cells) >= 2 and not LEVEL_PREFIX_RE.match(cells[0]):
                 volcano_name = cells[0]
-                province = cells[1] if len(cells) >= 2 else ""
-                level_text = " ".join(cells)
-                level = _normalize_level(level_text)
+                province = _normalize_province(cells[1])
+                level = _normalize_level(" ".join(cells[2:])) if len(cells) >= 3 else "Unknown"
+                if level == "Unknown":
+                    level = _normalize_level(" ".join(cells))
                 if level == "Unknown":
                     level = current_level
                 link_tag = element.find("a", href=True)
-                detail_url = urljoin(base_url, link_tag["href"]) if link_tag else base_url
-                key = volcano_name.lower()
-                if volcano_name and key not in seen:
-                    seen.add(key)
-                    records.append(
-                        {
-                            "volcano_name": volcano_name,
-                            "province": province,
-                            "activity_level": level,
-                            "detail_url": detail_url,
-                            "scraped_at_utc": scraped_at,
-                        }
-                    )
+                href = str(link_tag["href"]).strip() if link_tag else ""
+                detail_url = urljoin(base_url, href) if href else base_url
+                _add_record(
+                    records,
+                    seen,
+                    volcano_name,
+                    province,
+                    level,
+                    detail_url,
+                    scraped_at,
+                )
             continue
 
-        if element.name == "a" and element.get("href") and element.find_parent("tr") is None:
-            href = str(element["href"])
-            if "gunung-api" in href and "tingkat-aktivitas" not in href and len(text) <= 80:
-                volcano_name = text
+        if (
+            element.name == "a"
+            and element.get("href")
+            and element.find_parent(["tr", "nav", "header", "footer"]) is None
+        ):
+            href = str(element["href"]).strip()
+            slug = href.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1].lower()
+            if (
+                href
+                and "gunung-api" in href
+                and slug not in NON_VOLCANO_SLUGS
+                and not REPORT_LINK_TEXT_RE.match(text)
+                and not LEVEL_PREFIX_RE.match(text)
+                and len(text) <= 80
+            ):
                 level = _normalize_level(text)
                 if level == "Unknown":
                     level = current_level
-                key = volcano_name.lower()
-                if key not in seen and level != "Unknown":
-                    seen.add(key)
-                    records.append(
-                        {
-                            "volcano_name": volcano_name,
-                            "province": "",
-                            "activity_level": level,
-                            "detail_url": urljoin(base_url, href),
-                            "scraped_at_utc": scraped_at,
-                        }
-                    )
+                _add_record(
+                    records,
+                    seen,
+                    text,
+                    "",
+                    level,
+                    urljoin(base_url, href),
+                    scraped_at,
+                )
 
     return records
 

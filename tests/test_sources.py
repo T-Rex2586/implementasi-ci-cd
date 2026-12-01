@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from src.config import MONITORED_LOCATIONS, Settings
+from src.config import INDONESIA_BBOX, MONITORED_PROVINCES, Settings
 from src.sources.firms import parse_firms_csv
 from src.sources.magma import parse_magma_html
 from src.sources.mcd_burned_scar import fetch_mcd_burned_scar, parse_mcd64a1_stac_response
@@ -44,23 +44,40 @@ def test_parse_firms_csv_raises_on_invalid_key() -> None:
         )
 
 
-def test_parse_magma_html_extracts_volcanoes() -> None:
+def test_parse_magma_html_extracts_volcanoes_from_rowspan_table() -> None:
     html = (FIXTURES_DIR / "magma_sample.html").read_text(encoding="utf-8")
     records = parse_magma_html(
         html,
         base_url="https://magma.esdm.go.id/v1/gunung-api/tingkat-aktivitas",
     )
-    names = {r["volcano_name"]: r["activity_level"] for r in records}
-    assert names["Merapi"] == "Level III (Siaga)"
-    assert names["Lewotobi Laki-laki"] == "Level IV (Awas)"
-    assert names["Semeru"] == "Level II (Waspada)"
+    assert len(records) == 4
+    by_name = {r["volcano_name"]: r for r in records}
+    assert by_name["Merapi"]["activity_level"] == "Level III (Siaga)"
+    assert by_name["Merapi"]["province"] == "DI Yogyakarta dan Jawa Tengah"
+    assert "laporan/332068" in by_name["Merapi"]["detail_url"]
+    assert by_name["Semeru"]["activity_level"] == "Level III (Siaga)"
+    assert by_name["Semeru"]["province"] == "Jawa Timur"
+    assert by_name["Lewotobi Laki-laki"]["activity_level"] == "Level II (Waspada)"
+    assert by_name["Lewotobi Laki-laki"]["province"] == "Nusa Tenggara Timur"
+    assert by_name["Peut Sague"]["province"] == "Aceh"
+
+
+def test_monitored_provinces_covers_all_38_indonesian_provinces() -> None:
+    assert len(MONITORED_PROVINCES) == 38
+    names = [p.province for p in MONITORED_PROVINCES]
+    assert len(set(names)) == 38
+    west, south, east, north = INDONESIA_BBOX
+    for prov in MONITORED_PROVINCES:
+        assert west <= prov.longitude <= east
+        assert south <= prov.latitude <= north
 
 
 def test_parse_air_quality_response() -> None:
+    sample_prov = MONITORED_PROVINCES[:1]
     payload = [
         {
-            "latitude": 0.5071,
-            "longitude": 101.4478,
+            "latitude": sample_prov[0].latitude,
+            "longitude": sample_prov[0].longitude,
             "hourly": {
                 "time": ["2026-11-23T00:00", "2026-11-23T01:00"],
                 "pm10": [22.1, 25.4],
@@ -73,17 +90,19 @@ def test_parse_air_quality_response() -> None:
             },
         }
     ]
-    df = parse_air_quality_response(payload, MONITORED_LOCATIONS[:1], "2026-11-23T12:00:00Z")
+    df = parse_air_quality_response(payload, sample_prov, "2026-11-23T12:00:00Z")
     assert len(df) == 2
-    assert list(df["location"].unique()) == ["Pekanbaru"]
+    assert "location" not in df.columns
+    assert list(df["province"].unique()) == [sample_prov[0].province]
     assert df.loc[0, "pm2_5"] == 14.0
 
 
 def test_parse_weather_response() -> None:
+    sample_prov = MONITORED_PROVINCES[:1]
     payload = [
         {
-            "latitude": 0.5071,
-            "longitude": 101.4478,
+            "latitude": sample_prov[0].latitude,
+            "longitude": sample_prov[0].longitude,
             "hourly": {
                 "time": ["2026-11-23T00:00"],
                 "temperature_2m": [28.4],
@@ -95,8 +114,10 @@ def test_parse_weather_response() -> None:
             },
         }
     ]
-    df = parse_weather_response(payload, MONITORED_LOCATIONS[:1], "2026-11-23T12:00:00Z")
+    df = parse_weather_response(payload, sample_prov, "2026-11-23T12:00:00Z")
     assert len(df) == 1
+    assert "location" not in df.columns
+    assert list(df["province"].unique()) == [sample_prov[0].province]
     assert df.loc[0, "wind_speed_10m"] == 8.5
 
 
