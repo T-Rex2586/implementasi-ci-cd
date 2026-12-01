@@ -42,6 +42,38 @@ NON_VOLCANO_SLUGS = frozenset(
 )
 
 
+def _parse_float(value: str) -> float | None:
+    try:
+        return float(value.replace(",", ".").strip())
+    except ValueError:
+        return None
+
+
+def parse_magma_coordinates_html(html: str) -> dict[str, tuple[float, float]]:
+    """Extract {volcano_name_lower: (latitude, longitude)} from MAGMA base data table."""
+    soup = BeautifulSoup(html, "lxml")
+    coords: dict[str, tuple[float, float]] = {}
+
+    for tr in soup.select("table tbody tr"):
+        tds = tr.find_all("td")
+        if len(tds) < 3:
+            continue
+        name = " ".join(tds[0].get_text(" ", strip=True).split())
+        lat = _parse_float(tds[1].get_text(" ", strip=True))
+        lon = _parse_float(tds[2].get_text(" ", strip=True))
+        if name and lat is not None and lon is not None:
+            coords[name.lower()] = (lat, lon)
+
+    return coords
+
+
+def _derive_coordinates_url(magma_url: str) -> str:
+    stripped = magma_url.rstrip("/")
+    if stripped.endswith("/tingkat-aktivitas"):
+        return stripped.removesuffix("/tingkat-aktivitas")
+    return urljoin(magma_url, "/v1/gunung-api")
+
+
 def _normalize_level(text: str) -> str:
     for pattern, canonical in LEVEL_PATTERNS:
         if pattern.search(text):
@@ -91,15 +123,19 @@ def _add_record(
     level: str,
     detail_url: str,
     scraped_at: str,
+    coordinates: dict[str, tuple[float, float]] | None = None,
 ) -> None:
     key = volcano_name.strip().lower()
     if not key or key in seen or level == "Unknown":
         return
     seen.add(key)
+    lat, lon = (coordinates or {}).get(key, (None, None))
     records.append(
         {
             "volcano_name": volcano_name.strip(),
             "province": province,
+            "latitude": lat,
+            "longitude": lon,
             "activity_level": level,
             "detail_url": detail_url,
             "scraped_at_utc": scraped_at,
@@ -107,7 +143,11 @@ def _add_record(
     )
 
 
-def parse_magma_html(html: str, base_url: str) -> list[dict[str, Any]]:
+def parse_magma_html(
+    html: str,
+    base_url: str,
+    coordinates: dict[str, tuple[float, float]] | None = None,
+) -> list[dict[str, Any]]:
     """Extract volcano alert records from MAGMA Indonesia tingkat-aktivitas HTML."""
     soup = BeautifulSoup(html, "lxml")
     records: list[dict[str, Any]] = []
@@ -148,6 +188,7 @@ def parse_magma_html(html: str, base_url: str) -> list[dict[str, Any]]:
                             current_level,
                             detail_url,
                             scraped_at,
+                            coordinates,
                         )
                 continue
 
@@ -164,6 +205,7 @@ def parse_magma_html(html: str, base_url: str) -> list[dict[str, Any]]:
                         current_level,
                         detail_url,
                         scraped_at,
+                        coordinates,
                     )
                 continue
 
@@ -187,6 +229,7 @@ def parse_magma_html(html: str, base_url: str) -> list[dict[str, Any]]:
                     level,
                     detail_url,
                     scraped_at,
+                    coordinates,
                 )
             continue
 
@@ -216,6 +259,7 @@ def parse_magma_html(html: str, base_url: str) -> list[dict[str, Any]]:
                     level,
                     urljoin(base_url, href),
                     scraped_at,
+                    coordinates,
                 )
 
     return records
@@ -226,10 +270,24 @@ def fetch_magma_activity(
     settings: Settings,
     compact_timestamp: str,
 ) -> dict[str, Any]:
-    """Fetch volcanic activity status from MAGMA Indonesia portal."""
+    """Fetch volcanic activity status and coordinates from MAGMA Indonesia portal."""
     response = session.get(settings.magma_url, timeout=settings.request_timeout_seconds)
     response.raise_for_status()
-    records = parse_magma_html(response.text, base_url=settings.magma_url)
+
+    coordinates: dict[str, tuple[float, float]] = {}
+    coords_url = _derive_coordinates_url(settings.magma_url)
+    try:
+        coords_resp = session.get(coords_url, timeout=settings.request_timeout_seconds)
+        coords_resp.raise_for_status()
+        coordinates = parse_magma_coordinates_html(coords_resp.text)
+    except requests.RequestException:
+        coordinates = {}
+
+    records = parse_magma_html(
+        response.text,
+        base_url=settings.magma_url,
+        coordinates=coordinates,
+    )
 
     payload = {
         "source": "MAGMA Indonesia (PVMBG / Badan Geologi ESDM)",
